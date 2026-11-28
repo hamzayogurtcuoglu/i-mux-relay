@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -24,7 +25,7 @@ func TestSecret(t *testing.T) {
 	if len(sec) != 43 {
 		t.Fatalf("secret %q", sec)
 	}
-	want := "imux phone relay https://relay.example.com --secret " + sec
+	want := "https://relay.example.com#" + sec
 	if !strings.Contains(out.String(), want) {
 		t.Errorf("output %q lacks %q", out.String(), want)
 	}
@@ -33,10 +34,17 @@ func TestSecret(t *testing.T) {
 			t.Errorf("mode %v", fi.Mode())
 		}
 	}
+	if _, err := os.Stat(filepath.Join(dir, "domain")); err == nil {
+		t.Error("secret recorded the domain: only the server does")
+	}
+	// The server recorded its domain; secret then needs no flags.
+	if err := os.WriteFile(filepath.Join(dir, "domain"), []byte("relay.example.com\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	out.Reset()
 	_ = run(context.Background(), []string{"secret", "--data", dir}, &out, &out)
-	if !strings.Contains(out.String(), sec) {
-		t.Error("the secret changed without --new")
+	if !strings.Contains(out.String(), want) {
+		t.Errorf("without flags, the link %q is not printed again: %q", want, out.String())
 	}
 	out.Reset()
 	_ = run(context.Background(), []string{"secret", "--new", "--data", dir}, &out, &out)
@@ -45,12 +53,19 @@ func TestSecret(t *testing.T) {
 	}
 }
 
-func TestServeNeedsDomain(t *testing.T) {
-	var out bytes.Buffer
-	err := run(context.Background(), []string{"--data", t.TempDir()}, &out, &out)
-	if err == nil || !strings.Contains(err.Error(), "--domain") {
-		t.Fatalf("err %v", err)
+func TestSslip(t *testing.T) {
+	if n := sslipName(net.ParseIP("203.0.113.7")); n != "203-0-113-7.sslip.io" {
+		t.Error(n)
 	}
+	for ip, want := range map[string]bool{"203.0.113.7": true, "8.8.8.8": true, "10.0.0.1": false, "192.168.1.2": false, "100.100.1.1": false, "127.0.0.1": false, "169.254.1.1": false} {
+		if got := isPublic(net.ParseIP(ip).To4()); got != want {
+			t.Errorf("%s: %v", ip, got)
+		}
+	}
+}
+
+func TestUnknownCommand(t *testing.T) {
+	var out bytes.Buffer
 	if err := run(context.Background(), []string{"nope"}, &out, &out); err == nil {
 		t.Error("unknown command accepted")
 	}

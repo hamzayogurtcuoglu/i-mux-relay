@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -42,12 +43,13 @@ func main() {
 
 const usage = `imux-relay: a relay for i-mux's phone app, on your own server.
 
-  imux-relay --domain relay.example.com     HTTPS from Let's Encrypt (ports 443 and 80)
+  imux-relay [--domain relay.example.com]   HTTPS from Let's Encrypt (ports 443 and 80);
+                                            with no domain, this server's address as a-b-c-d.sslip.io
   imux-relay --domain relay.example.com --cert F --key F
                                             HTTPS with your own certificate
   imux-relay --listen :8080 --no-tls [--domain relay.example.com] [--behind-proxy]
                                             plain HTTP behind your own HTTPS proxy
-  imux-relay secret [--new]                 print the line for your computer (--new: a new secret)
+  imux-relay secret [--new]                 print the relay's link for i-mux (--new: a new secret)
   imux-relay version
 
 Flags:
@@ -125,6 +127,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if err := resolveDomain(&o, cmd == "serve"); err != nil {
+		return err
+	}
 	if cmd == "secret" {
 		printLine(stdout, o, sec)
 		return nil
@@ -170,14 +175,66 @@ func publicURL(o options) string {
 	return "https://" + o.domain
 }
 
+// Link is how the relay is handed to i-mux: its address with the secret in
+// the fragment, which nothing sends anywhere.
+func Link(o options, sec string) string { return publicURL(o) + "#" + sec }
+
 func printLine(w io.Writer, o options, sec string) {
-	fmt.Fprintf(w, "On your computer, run:\n\n  imux phone relay %s --secret %s\n\n", publicURL(o), sec)
+	l := Link(o, sec)
+	fmt.Fprintf(w, "\nYour relay's link: paste it in i-mux, Phone → Connect a relay…\n\n  %s\n\n(or on the computer: imux phone relay '%s')\n\n", l, l)
+}
+
+// resolveDomain fills in the domain when none is given: the one the relay
+// used before (kept in the data folder), else, when serving HTTPS, the
+// server's public IPv4 address as a sslip.io name.
+func resolveDomain(o *options, serving bool) error {
+	p := filepath.Join(o.data, "domain")
+	if o.domain == "" {
+		if b, err := os.ReadFile(p); err == nil {
+			o.domain = strings.TrimSpace(string(b))
+		}
+	}
+	if o.domain == "" && serving && !o.noTLS {
+		ip := publicIPv4()
+		if ip == nil {
+			return errors.New("no public IPv4 address here: give the relay's domain, as in imux-relay --domain relay.example.com")
+		}
+		o.domain = sslipName(ip)
+	}
+	if o.domain == "" || !serving {
+		return nil // only the server records it: the file stays its user's
+	}
+	return os.WriteFile(p, []byte(o.domain+"\n"), 0o600)
+}
+
+// sslipName is a name that resolves to ip by itself (sslip.io).
+func sslipName(ip net.IP) string {
+	return strings.ReplaceAll(ip.To4().String(), ".", "-") + ".sslip.io"
+}
+
+var cgnat = &net.IPNet{IP: net.IPv4(100, 64, 0, 0), Mask: net.CIDRMask(10, 32)}
+
+// publicIPv4 is the first public IPv4 address of this machine's interfaces,
+// or nil (a server behind NAT, where a domain must be given).
+func publicIPv4() net.IP {
+	addrs, _ := net.InterfaceAddrs()
+	for _, a := range addrs {
+		ipn, ok := a.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		if ip := ipn.IP.To4(); ip != nil && isPublic(ip) {
+			return ip
+		}
+	}
+	return nil
+}
+
+func isPublic(ip net.IP) bool {
+	return ip.IsGlobalUnicast() && !ip.IsPrivate() && !cgnat.Contains(ip)
 }
 
 func serve(ctx context.Context, o options, sec string, stdout, stderr io.Writer) error {
-	if !o.noTLS && o.domain == "" {
-		return errors.New("--domain is needed for HTTPS (or --no-tls behind your own proxy)")
-	}
 	if (o.cert == "") != (o.key == "") {
 		return errors.New("--cert and --key go together")
 	}

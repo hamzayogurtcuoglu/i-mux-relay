@@ -11,27 +11,43 @@ app's files come from your computer, so a new i-mux never needs a new relay.
 
 ## Set it up
 
-1. **A server:** any small Linux server you can reach from the internet (a VPS of a few dollars
-   a month is plenty).
-2. **A domain:** point a name, such as `relay.example.com`, at the server's address.
-3. **Run the relay** on the server:
+**On a Linux server**, one line:
 
-   ```sh
-   imux-relay --domain relay.example.com
-   ```
+```sh
+curl -fsSL https://raw.githubusercontent.com/hamzayogurtcuoglu/i-mux-relay/main/install.sh | sudo sh
+```
 
-   It gets its HTTPS certificate from Let's Encrypt by itself (ports 443 and 80 must be open)
-   and prints the line for your computer.
-4. **On your computer**, run the line it printed:
+It installs the relay as a service, gets its HTTPS certificate and prints the relay's **link**:
 
-   ```sh
-   imux phone relay https://relay.example.com --secret <secret>
-   ```
-5. **Pair your phone:** `imux phone pair` (or **Phone → Pair a phone…** in i-mux) and scan the QR
-   code. From then on the phone reaches i-mux wherever it is, while the computer is on.
+```
+  https://203-0-113-7.sslip.io#<secret>
+```
 
-`imux-relay secret` prints the line again; `imux-relay secret --new` makes a new secret (every
-computer must then be set up again).
+**In i-mux:** **Phone → Connect a relay…**, paste the link, then **Pair a phone…** and scan the
+QR code. That's all: the phone reaches i-mux anywhere, while the computer is on.
+
+Ports 80 and 443 of the server must be open to the internet.
+
+### Your own domain
+
+With no domain, the relay uses the server's public address as `a-b-c-d.sslip.io`, a public name
+that resolves to the address in it. To use your own, point it at the server and give it:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/hamzayogurtcuoglu/i-mux-relay/main/install.sh | sudo sh -s -- relay.example.com
+```
+
+The same line updates the relay later; the secret stays. `imux-relay secret --data
+/var/lib/imux-relay` prints the link again, `--new` makes a new secret (every computer must then
+connect again).
+
+### Docker
+
+```sh
+docker run -d --name imux-relay --restart unless-stopped -p 80:80 -p 443:443 \
+  -v imux-relay:/data ghcr.io/hamzayogurtcuoglu/i-mux-relay --domain relay.example.com
+docker logs imux-relay          # the link
+```
 
 ### Behind your own proxy
 
