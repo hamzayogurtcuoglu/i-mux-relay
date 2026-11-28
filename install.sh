@@ -36,7 +36,9 @@ esac
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-base="https://github.com/$REPO/releases/latest/download"
+# IMUX_RELAY_BASE: another place with the release's files (a mirror, or a
+# test); by default the newest GitHub release.
+base="${IMUX_RELAY_BASE:-https://github.com/$REPO/releases/latest/download}"
 tarball="imux-relay_linux_$ARCH.tar.gz"
 say "Downloading the newest imux-relay ($ARCH)…"
 curl -fsSL "$base/$tarball" -o "$tmp/$tarball" || die "cannot download $base/$tarball"
@@ -92,7 +94,13 @@ n=0
 while [ ! -s "$DATA/secret" ] || [ ! -s "$DATA/domain" ]; do
 	n=$((n + 1))
 	if [ "$n" -gt 30 ] || ! systemctl is-active --quiet imux-relay; then
-		journalctl -u imux-relay -n 20 --no-pager >&2 || true
+		log=$(journalctl -u imux-relay -n 20 --no-pager 2>/dev/null || true)
+		printf '%s\n' "$log" >&2
+		systemctl stop imux-relay >/dev/null 2>&1 || true
+		if printf '%s' "$log" | grep -q "no public IPv4"; then
+			die "this server has no public address of its own (it is behind NAT): give it a domain that points at it, as in
+  curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh | sudo sh -s -- relay.example.com"
+		fi
 		die "the relay did not start (above: its log)"
 	fi
 	sleep 1
