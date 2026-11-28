@@ -47,12 +47,20 @@ func (l *oneListener) Close() error {
 }
 func (l *oneListener) Addr() net.Addr { return l.c.LocalAddr() }
 
-type bufConn struct {
+// wsClientConn is the computer's side of the WebSocket, as a net.Conn.
+type wsClientConn struct {
 	net.Conn
-	r *bufio.Reader
+	ws *wsConn
 }
 
-func (c *bufConn) Read(b []byte) (int, error) { return c.r.Read(b) }
+func (c *wsClientConn) Read(b []byte) (int, error)  { return c.ws.Read(b) }
+func (c *wsClientConn) Write(b []byte) (int, error) { return c.ws.Write(b) }
+func (c *wsClientConn) Close() error                { return c.ws.Close() }
+
+// connectRequest is the computer's WebSocket handshake (RELAY-PROTOCOL v1).
+func connectRequest(conn net.Conn, room, sec, key string) {
+	fmt.Fprintf(conn, "GET /v1/connect?room=%s HTTP/1.1\r\nHost: relay\r\nAuthorization: Bearer %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Protocol: %s\r\n\r\n", room, sec, key, Subprotocol)
+}
 
 // computer connects a fake i-mux computer serving h to room; stop closes it.
 func computer(t *testing.T, base, room, sec string, h http.Handler) (status int, stop func()) {
@@ -68,7 +76,8 @@ func computer(t *testing.T, base, room, sec string, h http.Handler) (status int,
 	if err != nil {
 		t.Fatal(err)
 	}
-	fmt.Fprintf(conn, "GET /v1/connect?room=%s HTTP/1.1\r\nHost: relay\r\nAuthorization: Bearer %s\r\nConnection: Upgrade\r\nUpgrade: %s\r\n\r\n", room, sec, Version)
+	key := wsKey()
+	connectRequest(conn, room, sec, key)
 	br := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(br, nil)
 	if err != nil {
@@ -78,10 +87,13 @@ func computer(t *testing.T, base, room, sec string, h http.Handler) (status int,
 		_ = conn.Close()
 		return resp.StatusCode, func() {}
 	}
+	if resp.Header.Get("Sec-WebSocket-Accept") != wsAccept(key) || resp.Header.Get("Sec-WebSocket-Protocol") != Subprotocol {
+		t.Fatalf("handshake answer %v", resp.Header)
+	}
 	var p http.Protocols
 	p.SetUnencryptedHTTP2(true)
 	srv := &http.Server{Handler: h, Protocols: &p}
-	ln := &oneListener{c: &bufConn{conn, br}, done: make(chan struct{})}
+	ln := &oneListener{c: &wsClientConn{conn, newWS(br, conn, conn, true)}, done: make(chan struct{})}
 	go func() { _ = srv.Serve(ln) }()
 	return resp.StatusCode, func() { _ = srv.Close(); _ = conn.Close() }
 }
@@ -226,8 +238,8 @@ func TestConnectRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = resp.Body.Close()
-	if resp.StatusCode != 426 || resp.Header.Get("Upgrade") != Version {
-		t.Errorf("no upgrade: %d %q", resp.StatusCode, resp.Header.Get("Upgrade"))
+	if resp.StatusCode != 426 || resp.Header.Get("Sec-WebSocket-Protocol") != Subprotocol {
+		t.Errorf("no upgrade: %d %v", resp.StatusCode, resp.Header)
 	}
 	_, stop := computer(t, base, room1, secret, http.NotFoundHandler())
 	defer stop()
@@ -319,7 +331,7 @@ func TestPingDropsDeadComputer(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	fmt.Fprintf(conn, "GET /v1/connect?room=%s HTTP/1.1\r\nHost: relay\r\nAuthorization: Bearer %s\r\nConnection: Upgrade\r\nUpgrade: %s\r\n\r\n", room1, secret, Version)
+	connectRequest(conn, room1, secret, wsKey())
 	waitRooms(t, rl, 1)
 	// The first request makes the relay open HTTP/2; nothing answers.
 	go func() {

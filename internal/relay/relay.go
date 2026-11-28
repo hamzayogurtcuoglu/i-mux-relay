@@ -5,7 +5,6 @@
 package relay
 
 import (
-	"bufio"
 	"context"
 	"crypto/subtle"
 	"errors"
@@ -19,9 +18,6 @@ import (
 	"sync"
 	"time"
 )
-
-// Version is the protocol's Upgrade token.
-const Version = "imux-relay.v1"
 
 // MaxBody is the largest request body a phone may send.
 const MaxBody = 64 << 10
@@ -183,8 +179,12 @@ func (rl *Relay) connect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "wrong secret", http.StatusUnauthorized)
 		return
 	}
-	if !hasToken(r.Header, "Connection", "upgrade") || !hasToken(r.Header, "Upgrade", Version) {
-		w.Header().Set("Upgrade", Version)
+	key := r.Header.Get("Sec-WebSocket-Key")
+	if !hasToken(r.Header, "Connection", "upgrade") || !hasToken(r.Header, "Upgrade", "websocket") ||
+		r.Header.Get("Sec-WebSocket-Version") != "13" || key == "" || !hasToken(r.Header, "Sec-WebSocket-Protocol", Subprotocol) {
+		w.Header().Set("Upgrade", "websocket")
+		w.Header().Set("Sec-WebSocket-Version", "13")
+		w.Header().Set("Sec-WebSocket-Protocol", Subprotocol)
 		http.Error(w, "upgrade required", http.StatusUpgradeRequired)
 		return
 	}
@@ -206,7 +206,8 @@ func (rl *Relay) connect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = conn.SetDeadline(time.Time{})
-	if _, err := brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: " + Version + "\r\n\r\n"); err != nil {
+	if _, err := brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: " +
+		wsAccept(key) + "\r\nSec-WebSocket-Protocol: " + Subprotocol + "\r\n\r\n"); err != nil {
 		_ = conn.Close()
 		return
 	}
@@ -214,7 +215,7 @@ func (rl *Relay) connect(w http.ResponseWriter, r *http.Request) {
 		_ = conn.Close()
 		return
 	}
-	rm, err := rl.newRoom(name, &tunnel{Conn: conn, r: brw.Reader})
+	rm, err := rl.newRoom(name, &tunnel{Conn: conn, ws: newWS(brw.Reader, conn, conn, false)})
 	if err != nil {
 		_ = conn.Close()
 		return
@@ -348,7 +349,7 @@ var errGone = errors.New("relay: the computer is not connected")
 func (rm *room) close() {
 	rm.once.Do(func() {
 		close(rm.done)
-		_ = rm.conn.Conn.Close()
+		_ = rm.conn.Close()
 		if rm.cc != nil {
 			_ = rm.cc.Close()
 		}
@@ -389,17 +390,26 @@ func (rm *room) proxy(sub string) *httputil.ReverseProxy {
 	}
 }
 
-// tunnel is the hijacked connection, reading first what the HTTP server had
-// already buffered, and closing its room on any end.
+// tunnel is the hijacked connection's byte stream, carried by its
+// WebSocket (reading first what the HTTP server had already buffered), and
+// closing its room on any end.
 type tunnel struct {
-	net.Conn
-	r       *bufio.Reader
-	onClose func()
-	once    sync.Once
+	net.Conn // the connection under the WebSocket: addresses, deadlines
+	ws       *wsConn
+	onClose  func()
+	once     sync.Once
 }
 
 func (t *tunnel) Read(b []byte) (int, error) {
-	n, err := t.r.Read(b)
+	n, err := t.ws.Read(b)
+	if err != nil {
+		t.ended()
+	}
+	return n, err
+}
+
+func (t *tunnel) Write(b []byte) (int, error) {
+	n, err := t.ws.Write(b)
 	if err != nil {
 		t.ended()
 	}
@@ -407,7 +417,10 @@ func (t *tunnel) Read(b []byte) (int, error) {
 }
 
 func (t *tunnel) Close() error {
-	err := t.Conn.Close()
+	// The close frame is a courtesy: never wait long on a computer that
+	// does not read.
+	_ = t.SetWriteDeadline(time.Now().Add(time.Second))
+	err := t.ws.Close()
 	t.ended()
 	return err
 }
