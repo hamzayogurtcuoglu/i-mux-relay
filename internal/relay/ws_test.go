@@ -45,7 +45,9 @@ func TestWSStream(t *testing.T) {
 // the stream; a text frame and an unmasked client frame are refused.
 func TestWSControl(t *testing.T) {
 	client, server, _, sc := wsPair()
-	go func() { _ = server.writeFrame(opPing, []byte("hi")) }()
+	// server is passed, not shared: this ping may be written only after the
+	// pipe closed, with nothing ordering it before server is reassigned.
+	go func(server *wsConn) { _ = server.writeFrame(opPing, []byte("hi")) }(server)
 	got := make(chan []byte, 1)
 	go func() {
 		// The server reads the pong the client sends, then the data.

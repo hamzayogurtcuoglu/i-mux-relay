@@ -46,10 +46,19 @@ func TestSecret(t *testing.T) {
 	if !strings.Contains(out.String(), want) {
 		t.Errorf("without flags, the link %q is not printed again: %q", want, out.String())
 	}
+	// --new leaves the rooms' keys: each computer keeps its room.
+	rooms := filepath.Join(dir, "rooms")
+	keys := `{"AAAAAAAAAAAAAAAAAAAAAA": "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"}` + "\n"
+	if err := os.WriteFile(rooms, []byte(keys), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	out.Reset()
 	_ = run(context.Background(), []string{"secret", "--new", "--data", dir}, &out, &out)
 	if strings.Contains(out.String(), sec) {
 		t.Error("--new kept the secret")
+	}
+	if b, err := os.ReadFile(rooms); err != nil || string(b) != keys {
+		t.Errorf("--new changed the rooms' keys: %q %v", b, err)
 	}
 }
 
@@ -80,5 +89,21 @@ func TestServeNoTLS(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "https://<your domain>") {
 		t.Errorf("output %q", out.String())
+	}
+}
+
+// TestServeBadRoomKeys: a rooms' keys file that cannot be read stops the
+// relay, naming the file.
+func TestServeBadRoomKeys(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "rooms")
+	if err := os.WriteFile(p, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var out bytes.Buffer
+	if err := run(ctx, []string{"--no-tls", "--listen", "127.0.0.1:0", "--data", dir}, &out, &out); err == nil || !strings.Contains(err.Error(), p) {
+		t.Errorf("serving with %s unreadable: %v", p, err)
 	}
 }

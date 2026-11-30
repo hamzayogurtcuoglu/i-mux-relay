@@ -36,6 +36,12 @@ type Config struct {
 	Secret string
 	// MaxRooms is how many computers may be connected at once (100).
 	MaxRooms int
+	// RoomKeys is the file that keeps the rooms' keys (their SHA-256), so
+	// that a room stays its computer's across restarts; "" keeps them in
+	// memory only.
+	RoomKeys string
+	// MaxKeys is how many rooms' keys the relay keeps (1000).
+	MaxKeys int
 	// RoomRequests is how many requests a room serves at once (100).
 	RoomRequests int
 	// Rate and Burst limit each client address's requests per second (20, 40).
@@ -59,13 +65,18 @@ type Relay struct {
 	cfg   Config
 	mu    sync.Mutex
 	rooms map[string]*room
+	keys  map[string][32]byte // the SHA-256 of each claimed room's key
 	lim   *limiter
 }
 
-// New makes a relay.
-func New(cfg Config) *Relay {
+// New makes a relay, with the rooms' keys kept in cfg.RoomKeys; a file
+// that cannot be read is an error.
+func New(cfg Config) (*Relay, error) {
 	if cfg.MaxRooms <= 0 {
 		cfg.MaxRooms = 100
+	}
+	if cfg.MaxKeys <= 0 {
+		cfg.MaxKeys = 1000
 	}
 	if cfg.RoomRequests <= 0 {
 		cfg.RoomRequests = 100
@@ -82,7 +93,11 @@ func New(cfg Config) *Relay {
 	if cfg.PingTimeout <= 0 {
 		cfg.PingTimeout = 15 * time.Second
 	}
-	return &Relay{cfg: cfg, rooms: map[string]*room{}, lim: newLimiter(cfg.Rate, cfg.Burst)}
+	keys, err := loadKeys(cfg.RoomKeys)
+	if err != nil {
+		return nil, err
+	}
+	return &Relay{cfg: cfg, rooms: map[string]*room{}, keys: keys, lim: newLimiter(cfg.Rate, cfg.Burst)}, nil
 }
 
 // Rooms is how many computers are connected.
@@ -179,6 +194,11 @@ func (rl *Relay) connect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "wrong secret", http.StatusUnauthorized)
 		return
 	}
+	sum, ok := roomKeySum(r.Header)
+	if !ok {
+		http.Error(w, "bad room key", http.StatusBadRequest)
+		return
+	}
 	key := r.Header.Get("Sec-WebSocket-Key")
 	if !hasToken(r.Header, "Connection", "upgrade") || !hasToken(r.Header, "Upgrade", "websocket") ||
 		r.Header.Get("Sec-WebSocket-Version") != "13" || key == "" || !hasToken(r.Header, "Sec-WebSocket-Protocol", Subprotocol) {
@@ -192,12 +212,22 @@ func (rl *Relay) connect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "connect with HTTP/1.1", http.StatusHTTPVersionNotSupported)
 		return
 	}
-	rl.mu.Lock()
-	_, had := rl.rooms[name]
-	full := !had && len(rl.rooms) >= rl.cfg.MaxRooms
-	rl.mu.Unlock()
-	if full {
+	addr := rl.clientAddr(r)
+	switch err := rl.admit(name, sum); {
+	case errors.Is(err, errFull):
 		http.Error(w, "the relay is full", http.StatusTooManyRequests)
+		return
+	case errors.Is(err, errOtherKey):
+		rl.logf("room %s… refused from %s: it has another key", name[:4], addr)
+		http.Error(w, "the room belongs to another computer", http.StatusConflict)
+		return
+	case errors.Is(err, errKeysFull):
+		rl.logf("room %s… refused from %s: %v", name[:4], addr, err)
+		http.Error(w, "the relay is full", http.StatusTooManyRequests)
+		return
+	case err != nil:
+		rl.logf("room %s… refused from %s: cannot keep its key: %v", name[:4], addr, err)
+		http.Error(w, "cannot keep the room's key", http.StatusInternalServerError)
 		return
 	}
 	conn, brw, err := http.NewResponseController(w).Hijack()
@@ -221,13 +251,23 @@ func (rl *Relay) connect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rl.mu.Lock()
+	if !rl.fits(name, sum) {
+		// The room was claimed after this computer, which has no key, was
+		// admitted.
+		rl.mu.Unlock()
+		rm.close()
+		rl.logf("room %s… refused from %s: it has another key", name[:4], addr)
+		return
+	}
 	old := rl.rooms[name]
 	rl.rooms[name] = rm
 	rl.mu.Unlock()
+	replaced := ""
 	if old != nil {
 		old.close()
+		replaced = " (replaced its previous connection)"
 	}
-	rl.logf("room %s… connected from %s", name[:4], rl.clientAddr(r))
+	rl.logf("room %s… connected from %s%s", name[:4], addr, replaced)
 	go func() {
 		<-rm.done
 		rl.mu.Lock()
@@ -336,9 +376,11 @@ func (rl *Relay) newRoom(name string, conn *tunnel) (*room, error) {
 		return nil, err
 	}
 	rm.cc = cc
+	// cc.Close, within rm.close, may run the hook itself: close the room
+	// from another goroutine, as the tunnel does.
 	cc.SetStateHook(func(cc *http.ClientConn) {
 		if cc.Err() != nil {
-			rm.close()
+			go rm.close()
 		}
 	})
 	return rm, nil

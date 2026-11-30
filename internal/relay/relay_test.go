@@ -2,12 +2,20 @@ package relay
 
 import (
 	"bufio"
+	"bytes"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +27,19 @@ const (
 	room1  = "AAAAAAAAAAAAAAAAAAAAAA"
 	room2  = "BBBBBBBBBBBBBBBBBBBBBB"
 )
+
+// Room keys: 32 bytes in URL-safe base64 without padding.
+var (
+	key1 = base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32))
+	key2 = base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{2}, 32))
+)
+
+// keySum is the SHA-256 of room key rk, as the relay keeps it.
+func keySum(rk string) string {
+	b, _ := base64.RawURLEncoding.DecodeString(rk)
+	s := sha256.Sum256(b)
+	return base64.RawURLEncoding.EncodeToString(s[:])
+}
 
 // oneListener hands out one connection, then waits until closed.
 type oneListener struct {
@@ -57,13 +78,24 @@ func (c *wsClientConn) Read(b []byte) (int, error)  { return c.ws.Read(b) }
 func (c *wsClientConn) Write(b []byte) (int, error) { return c.ws.Write(b) }
 func (c *wsClientConn) Close() error                { return c.ws.Close() }
 
-// connectRequest is the computer's WebSocket handshake (RELAY-PROTOCOL v1).
-func connectRequest(conn net.Conn, room, sec, key string) {
-	fmt.Fprintf(conn, "GET /v1/connect?room=%s HTTP/1.1\r\nHost: relay\r\nAuthorization: Bearer %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Protocol: %s\r\n\r\n", room, sec, key, Subprotocol)
+// connectRequest is the computer's WebSocket handshake (RELAY-PROTOCOL v1),
+// with the room key rk ("": none, as an older i-mux).
+func connectRequest(conn net.Conn, room, sec, key, rk string) {
+	if rk != "" {
+		rk = "X-Imux-Room-Key: " + rk + "\r\n"
+	}
+	fmt.Fprintf(conn, "GET /v1/connect?room=%s HTTP/1.1\r\nHost: relay\r\nAuthorization: Bearer %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Protocol: %s\r\n%s\r\n", room, sec, key, Subprotocol, rk)
 }
 
-// computer connects a fake i-mux computer serving h to room; stop closes it.
+// computer connects a fake i-mux computer serving h to room, with no room
+// key (an older i-mux); stop closes it.
 func computer(t *testing.T, base, room, sec string, h http.Handler) (status int, stop func()) {
+	t.Helper()
+	return keyedComputer(t, base, room, sec, "", h)
+}
+
+// keyedComputer is computer with the room key rk.
+func keyedComputer(t *testing.T, base, room, sec, rk string, h http.Handler) (status int, stop func()) {
 	t.Helper()
 	var conn net.Conn
 	var err error
@@ -77,7 +109,7 @@ func computer(t *testing.T, base, room, sec string, h http.Handler) (status int,
 		t.Fatal(err)
 	}
 	key := wsKey()
-	connectRequest(conn, room, sec, key)
+	connectRequest(conn, room, sec, key, rk)
 	br := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(br, nil)
 	if err != nil {
@@ -103,10 +135,42 @@ func newRelay(t *testing.T, cfg Config) (*Relay, string) {
 	if cfg.Secret == "" {
 		cfg.Secret = secret
 	}
-	rl := New(cfg)
+	rl, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ts := httptest.NewServer(rl)
 	t.Cleanup(ts.Close)
 	return rl, ts.URL
+}
+
+// logs is what a relay logged, read while it writes.
+type logs struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *logs) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+// wait waits until the log holds s, and returns the log.
+func (l *logs) wait(t *testing.T, s string) string {
+	t.Helper()
+	out := ""
+	for i := 0; i < 200; i++ {
+		l.mu.Lock()
+		out = l.b.String()
+		l.mu.Unlock()
+		if strings.Contains(out, s) {
+			return out
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("the log lacks %q:\n%s", s, out)
+	return ""
 }
 
 func waitRooms(t *testing.T, rl *Relay, n int) {
@@ -268,6 +332,215 @@ func TestReplace(t *testing.T) {
 	t.Fatal("the newer connection never took the room")
 }
 
+// TestRoomKey: a key claims a free room and takes it again, replacing the
+// live connection (which the log says); another key, or none, is refused
+// with 409, leaves the room's computer be, and is logged without a key.
+func TestRoomKey(t *testing.T) {
+	var lg logs
+	_, base := newRelay(t, Config{Log: log.New(&lg, "", 0)})
+	say := func(s string) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, s) })
+	}
+	code, stop1 := keyedComputer(t, base, room1, secret, key1, say("first"))
+	defer stop1()
+	if code != 101 {
+		t.Fatalf("a key on a free room: %d", code)
+	}
+	code, stop2 := keyedComputer(t, base, room1, secret, key1, say("second"))
+	defer stop2()
+	if code != 101 {
+		t.Fatalf("the same key again: %d", code)
+	}
+	lg.wait(t, "(replaced its previous connection)")
+	if code, _ := keyedComputer(t, base, room1, secret, key2, say("other")); code != 409 {
+		t.Errorf("another key: %d", code)
+	}
+	if code, _ := computer(t, base, room1, secret, say("none")); code != 409 {
+		t.Errorf("no key: %d", code)
+	}
+	if _, body := get(t, base+"/r/"+room1+"/"); body != "second" {
+		t.Errorf("after the refusals, phones reach %q", body)
+	}
+	out := lg.wait(t, "room AAAA… refused from ")
+	if strings.Count(out, ": it has another key") != 2 {
+		t.Errorf("refusals logged: %s", out)
+	}
+	for _, s := range []string{room1, key1, key2, keySum(key1), keySum(key2)} {
+		if strings.Contains(out, s) {
+			t.Errorf("the log shows %q: %s", s, out)
+		}
+	}
+}
+
+// TestRoomKeyNone: with no key (an older i-mux) a computer takes a room
+// that has none, as before, and claims nothing: a key then claims it.
+func TestRoomKeyNone(t *testing.T) {
+	_, base := newRelay(t, Config{})
+	for i, rk := range []string{"", "", key1} {
+		code, stop := keyedComputer(t, base, room1, secret, rk, http.NotFoundHandler())
+		defer stop()
+		if code != 101 {
+			t.Fatalf("connection %d: %d", i+1, code)
+		}
+	}
+	if code, _ := keyedComputer(t, base, room1, secret, key2, http.NotFoundHandler()); code != 409 {
+		t.Errorf("another key once claimed: %d", code)
+	}
+}
+
+// TestRoomKeyMalformed: a room key that is not 32 bytes in URL-safe base64
+// without padding is refused with 400.
+func TestRoomKeyMalformed(t *testing.T) {
+	_, base := newRelay(t, Config{})
+	for _, rk := range []string{
+		key1[:42], // short
+		key1 + "A",
+		base64.URLEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32)), // padded
+		key1[:42] + "=",
+		"+" + key1[1:],                // not URL-safe
+		strings.Repeat("A", 42) + "B", // bits beyond the 32 bytes
+	} {
+		if code, _ := keyedComputer(t, base, room1, secret, rk, http.NotFoundHandler()); code != 400 {
+			t.Errorf("%q: %d", rk, code)
+		}
+	}
+}
+
+// TestRoomKeysKept: a claim is written to the file (0600, the key's
+// SHA-256 and not the key), which a new relay, as after a restart, reads
+// and keeps when it writes the next claim.
+func TestRoomKeysKept(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "rooms")
+	kept := func() map[string]string {
+		var m map[string]string
+		b, err := os.ReadFile(p)
+		if err == nil {
+			err = json.Unmarshal(b, &m)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	h := http.NotFoundHandler()
+	_, base := newRelay(t, Config{RoomKeys: p})
+	code, stop := keyedComputer(t, base, room1, secret, key1, h)
+	stop()
+	if code != 101 {
+		t.Fatalf("a claim: %d", code)
+	}
+	if m := kept(); len(m) != 1 || m[room1] != keySum(key1) {
+		t.Errorf("the file keeps %v", m)
+	}
+	if runtime.GOOS != "windows" {
+		if fi, _ := os.Stat(p); fi.Mode().Perm() != 0o600 {
+			t.Errorf("mode %v", fi.Mode())
+		}
+	}
+	_, base = newRelay(t, Config{RoomKeys: p})
+	if code, _ := keyedComputer(t, base, room1, secret, key2, h); code != 409 {
+		t.Errorf("another key after a restart: %d", code)
+	}
+	code, stop = keyedComputer(t, base, room1, secret, key1, h)
+	stop()
+	if code != 101 {
+		t.Errorf("the key after a restart: %d", code)
+	}
+	code, stop = keyedComputer(t, base, room2, secret, key2, h)
+	stop()
+	if m := kept(); code != 101 || len(m) != 2 || m[room1] != keySum(key1) || m[room2] != keySum(key2) {
+		t.Errorf("a second claim: %d, the file keeps %v", code, m)
+	}
+}
+
+// TestRoomKeysFile: a claim that cannot be written is refused with 500 and
+// not kept; a file that cannot be read stops the relay, naming the file.
+func TestRoomKeysFile(t *testing.T) {
+	_, base := newRelay(t, Config{RoomKeys: filepath.Join(t.TempDir(), "gone", "rooms")})
+	if code, _ := keyedComputer(t, base, room1, secret, key1, http.NotFoundHandler()); code != 500 {
+		t.Errorf("a claim not written: %d", code)
+	}
+	code, stop := computer(t, base, room1, secret, http.NotFoundHandler())
+	defer stop()
+	if code != 101 {
+		t.Errorf("no key after a claim not written: %d", code)
+	}
+	p := filepath.Join(t.TempDir(), "rooms")
+	for _, bad := range []string{"{", "[]", `{"` + room1 + `": "` + key1[:20] + `"}`, `{"short": "` + keySum(key1) + `"}`} {
+		if err := os.WriteFile(p, []byte(bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := New(Config{Secret: secret, RoomKeys: p}); err == nil || !strings.Contains(err.Error(), p) {
+			t.Errorf("%s: %v", bad, err)
+		}
+	}
+}
+
+// TestRoomKeysLimit: beyond MaxKeys a new claim is refused with 429; a room
+// claimed before, and a room taken without a key, are not.
+func TestRoomKeysLimit(t *testing.T) {
+	_, base := newRelay(t, Config{MaxKeys: 1})
+	h := http.NotFoundHandler()
+	code, stop := keyedComputer(t, base, room1, secret, key1, h)
+	defer stop()
+	if code != 101 {
+		t.Fatalf("a claim: %d", code)
+	}
+	if code, _ := keyedComputer(t, base, room2, secret, key2, h); code != 429 {
+		t.Errorf("a claim beyond the limit: %d", code)
+	}
+	code, stop = keyedComputer(t, base, room1, secret, key1, h)
+	defer stop()
+	if code != 101 {
+		t.Errorf("a room claimed before: %d", code)
+	}
+	code, stop = computer(t, base, room2, secret, h)
+	defer stop()
+	if code != 101 {
+		t.Errorf("no key: %d", code)
+	}
+}
+
+// TestRoomKeyRace: computers that claim a free room at once, each with its
+// own key: exactly one takes it.
+func TestRoomKeyRace(t *testing.T) {
+	_, base := newRelay(t, Config{RoomKeys: filepath.Join(t.TempDir(), "rooms")})
+	const n = 8
+	start := make(chan struct{})
+	codes := make(chan int, n)
+	for i := range n {
+		conn, err := net.Dial("tcp", strings.TrimPrefix(base, "http://"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		rk := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{byte(i)}, 32))
+		go func() {
+			<-start
+			connectRequest(conn, room1, secret, wsKey(), rk)
+			code := 0
+			if resp, err := http.ReadResponse(bufio.NewReader(conn), nil); err == nil {
+				code = resp.StatusCode
+			}
+			codes <- code
+		}()
+	}
+	close(start)
+	won := 0
+	for range n {
+		switch code := <-codes; code {
+		case 101:
+			won++
+		case 409:
+		default:
+			t.Errorf("a claim answered %d", code)
+		}
+	}
+	if won != 1 {
+		t.Errorf("%d computers took the room, want 1", won)
+	}
+}
+
 func TestLimits(t *testing.T) {
 	_, base := newRelay(t, Config{Rate: 1, Burst: 4})
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -331,7 +604,7 @@ func TestPingDropsDeadComputer(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	connectRequest(conn, room1, secret, wsKey())
+	connectRequest(conn, room1, secret, wsKey(), "")
 	waitRooms(t, rl, 1)
 	// The first request makes the relay open HTTP/2; nothing answers.
 	go func() {
@@ -360,7 +633,10 @@ func TestLimiter(t *testing.T) {
 }
 
 func TestOverTLS(t *testing.T) {
-	rl := New(Config{Secret: secret, TLS: true})
+	rl, err := New(Config{Secret: secret, TLS: true})
+	if err != nil {
+		t.Fatal(err)
+	}
 	ts := httptest.NewUnstartedServer(rl)
 	ts.EnableHTTP2 = true
 	ts.StartTLS()

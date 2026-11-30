@@ -60,12 +60,37 @@ imux-relay --listen 127.0.0.1:8080 --no-tls --behind-proxy --domain relay.exampl
 
 With your own certificate instead of Let's Encrypt: `--cert cert.pem --key key.pem`.
 
+## Each computer's room
+
+Each computer has its own room on the relay, and a **room key** it sends when it connects. The
+relay keeps the SHA-256 of the key a room was first connected with and from then on lets only
+that key in: a computer that has the relay's link cannot take another's room. Older i-mux
+versions send no key; they still connect, as before, to a room that has none.
+
+The keys are kept in the relay's data folder (`--data`): `/var/lib/imux-relay/rooms` when set up
+with the one line, `/data/rooms` in the Docker volume. A new secret (`--new`) leaves them: each
+computer keeps its room.
+
+This line in the relay's log (`journalctl -u imux-relay`, `docker logs imux-relay`):
+
+```
+room abcd… refused from 203.0.113.9: it has another key
+```
+
+means a computer tried to take a room that is not its own: someone else holds the relay's link.
+Make a new one with `imux-relay secret --new`, restart the relay, and paste the new link in i-mux
+on each of your computers.
+
 ## What the relay can see
 
 The addresses and times of your phone and computer, the sizes of what passes, and the app's own
 files (HTML, JavaScript), which a relay could change. It cannot read what the phone and the
 computer say. **Use a relay you run or trust.** The secret keeps strangers from connecting their
 computers to yours.
+
+The relay serves the app's code to your phone, so it is as trusted as your computer: give it a
+domain of your own rather than sslip.io (whoever controls a name's DNS can get a certificate for
+it), and keep its server for the relay alone.
 
 ## Protocol
 

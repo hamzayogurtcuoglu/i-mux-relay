@@ -56,13 +56,13 @@ Flags:
 `
 
 type options struct {
-	domain, email, cert, key    string
-	listen, httpsAddr, httpAddr string
-	data                        string
-	noTLS, behindProxy          bool
-	maxRooms, roomRequests      int
-	rate, burst                 float64
-	newSecret                   bool
+	domain, email, cert, key        string
+	listen, httpsAddr, httpAddr     string
+	data                            string
+	noTLS, behindProxy              bool
+	maxRooms, maxKeys, roomRequests int
+	rate, burst                     float64
+	newSecret                       bool
 }
 
 func flags(name string, o *options, stderr io.Writer) *flag.FlagSet {
@@ -79,10 +79,11 @@ func flags(name string, o *options, stderr io.Writer) *flag.FlagSet {
 	fs.StringVar(&o.listen, "listen", ":8080", "the address with --no-tls")
 	fs.StringVar(&o.httpsAddr, "https", ":443", "the HTTPS address")
 	fs.StringVar(&o.httpAddr, "http", ":80", "the HTTP address for Let's Encrypt and redirects")
-	fs.StringVar(&o.data, "data", defaultData(), "the folder for the secret and certificates")
+	fs.StringVar(&o.data, "data", defaultData(), "the folder for the secret, the rooms' keys and certificates")
 	fs.BoolVar(&o.noTLS, "no-tls", false, "serve plain HTTP (behind your own HTTPS proxy)")
 	fs.BoolVar(&o.behindProxy, "behind-proxy", false, "take clients' addresses from X-Forwarded-For")
 	fs.IntVar(&o.maxRooms, "max-rooms", 100, "computers connected at once")
+	fs.IntVar(&o.maxKeys, "max-keys", 1000, "rooms' keys kept (one per computer)")
 	fs.IntVar(&o.roomRequests, "room-requests", 100, "requests at once per computer")
 	fs.Float64Var(&o.rate, "rate", 20, "requests a second per client address")
 	fs.Float64Var(&o.burst, "burst", 40, "the burst above that rate")
@@ -239,10 +240,13 @@ func serve(ctx context.Context, o options, sec string, stdout, stderr io.Writer)
 		return errors.New("--cert and --key go together")
 	}
 	logger := log.New(stderr, "", log.LstdFlags)
-	rl := relay.New(relay.Config{
-		Secret: sec, MaxRooms: o.maxRooms, RoomRequests: o.roomRequests,
-		Rate: o.rate, Burst: o.burst, TLS: !o.noTLS, BehindProxy: o.behindProxy, Log: logger,
+	rl, err := relay.New(relay.Config{
+		Secret: sec, RoomKeys: filepath.Join(o.data, "rooms"), MaxRooms: o.maxRooms, MaxKeys: o.maxKeys,
+		RoomRequests: o.roomRequests, Rate: o.rate, Burst: o.burst, TLS: !o.noTLS, BehindProxy: o.behindProxy, Log: logger,
 	})
+	if err != nil {
+		return err
+	}
 	srv := &http.Server{
 		Handler:           rl,
 		ReadHeaderTimeout: 10 * time.Second,
