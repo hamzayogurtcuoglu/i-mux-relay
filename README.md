@@ -69,8 +69,10 @@ ExecStart=/usr/local/bin/imux-relay --data /var/lib/imux-relay --listen 127.0.0.
 sudo systemctl restart imux-relay
 ```
 
-The proxy must pass the computer's WebSocket and the phones' live streams. For nginx, with a
-certificate for the name (`sudo certbot --nginx -d relay.example.com` gets one):
+Point the name at the server (a DNS `A` record). The proxy must pass the computer's WebSocket and
+the phones' live streams. For nginx, get a certificate for the name without touching the other
+sites (`sudo certbot certonly --nginx -d relay.example.com`; it renews by itself), then add
+`/etc/nginx/conf.d/imux-relay.conf`:
 
 ```nginx
 server {
@@ -97,8 +99,8 @@ sudo nginx -t && sudo systemctl reload nginx
 sudo imux-relay secret --data /var/lib/imux-relay    # the link, with the domain
 ```
 
-A relay at a new address is a new place for the computers: on each, `imux phone relay off`,
-then the new link (`imux phone relay '<link>'`), and pair the phones again.
+A relay at a new address is a new place for the computers: on each, **Phone → Connect a relay…**
+with the new link (or `imux phone relay '<link>'`), then pair the phones again.
 
 With your own certificate instead of Let's Encrypt, and no proxy: `--cert cert.pem --key key.pem`.
 
@@ -117,6 +119,13 @@ sudo userdel imux-relay
 `/var/lib/imux-relay` holds the secret, the rooms' keys and the certificates: the computers that
 used the relay need another one then (`imux phone relay off` on each). With Docker:
 `docker rm -f imux-relay && docker volume rm imux-relay`.
+
+Behind nginx, remove its site too, and the certificate if you like:
+
+```sh
+sudo rm /etc/nginx/conf.d/imux-relay.conf && sudo systemctl reload nginx
+sudo certbot delete --cert-name relay.example.com
+```
 
 ## Each computer's room
 
