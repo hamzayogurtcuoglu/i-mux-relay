@@ -19,8 +19,12 @@ import (
 	"time"
 )
 
-// MaxBody is the largest request body a phone may send.
+// MaxBody is the largest request body a phone may send, but for a photo.
 const MaxBody = 64 << 10
+
+// MaxUpload is the largest photo a phone may send (POST api/upload): what
+// i-mux reads for it, twice its 8 MiB photo and 1 MiB (D135 in i-mux).
+const MaxUpload = 17 << 20
 
 var roomRE = regexp.MustCompile(`^[A-Za-z0-9_-]{22}$`)
 
@@ -302,7 +306,11 @@ func (rl *Relay) forward(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if r.ContentLength > MaxBody {
+	limit := int64(MaxBody)
+	if r.Method == http.MethodPost && sub == "api/upload" {
+		limit = MaxUpload
+	}
+	if r.ContentLength > limit {
 		http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
 		return
 	}
@@ -320,7 +328,7 @@ func (rl *Relay) forward(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "too many requests", http.StatusTooManyRequests)
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, MaxBody)
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	rm.proxy(sub).ServeHTTP(w, r)
 }
 

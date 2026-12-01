@@ -69,10 +69,10 @@ ExecStart=/usr/local/bin/imux-relay --data /var/lib/imux-relay --listen 127.0.0.
 sudo systemctl restart imux-relay
 ```
 
-Point the name at the server (a DNS `A` record). The proxy must pass the computer's WebSocket and
-the phones' live streams. For nginx, get a certificate for the name without touching the other
-sites (`sudo certbot certonly --nginx -d relay.example.com`; it renews by itself), then add
-`/etc/nginx/conf.d/imux-relay.conf`:
+Point the name at the server (a DNS `A` record). The proxy must pass the computer's WebSocket,
+the phones' live streams and their photos (up to 17 MiB). For nginx, get a certificate for the
+name without touching the other sites (`sudo certbot certonly --nginx -d relay.example.com`; it
+renews by itself), then add `/etc/nginx/conf.d/imux-relay.conf`:
 
 ```nginx
 server {
@@ -90,6 +90,7 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_buffering off;                        # the phones' live streams
         proxy_read_timeout 1h;
+        client_max_body_size 17m;                   # a photo from the phone
     }
 }
 ```

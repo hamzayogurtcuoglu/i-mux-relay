@@ -579,6 +579,58 @@ func TestLimits(t *testing.T) {
 	}
 }
 
+// TestUploadLimit: a photo, POST api/upload, may be up to MaxUpload, where
+// any other body stops at MaxBody (D135 in i-mux).
+func TestUploadLimit(t *testing.T) {
+	rl, base := newRelay(t, Config{})
+	got := make(chan int64, 1)
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n, err := io.Copy(io.Discard, r.Body)
+		if err != nil {
+			t.Errorf("computer read: %v", err)
+		}
+		got <- n
+		w.WriteHeader(http.StatusNoContent)
+	})
+	code, stop := computer(t, base, room1, secret, h)
+	defer stop()
+	if code != 101 {
+		t.Fatalf("connect: %d", code)
+	}
+	waitRooms(t, rl, 1)
+	post := func(path string, body io.Reader, hdr ...string) int {
+		t.Helper()
+		req, _ := http.NewRequest("POST", base+"/r/"+room1+path, body)
+		req.Header.Set("Content-Type", "application/json")
+		for i := 0; i+1 < len(hdr); i += 2 {
+			req.Header.Set(hdr[i], hdr[i+1])
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	photo := strings.Repeat("x", 2<<20)
+	// With its length, as a browser sends it, and of a length not known.
+	for _, body := range []io.Reader{strings.NewReader(photo), io.MultiReader(strings.NewReader(photo))} {
+		if c := post("/api/upload", body); c != 204 {
+			t.Fatalf("a 2 MiB photo: %d", c)
+		}
+		if n := <-got; n != 2<<20 {
+			t.Errorf("the computer got %d bytes of a 2 MiB photo", n)
+		}
+	}
+	// The relay answers before the body is sent.
+	if c := post("/api/upload", strings.NewReader(strings.Repeat("x", MaxUpload+1)), "Expect", "100-continue"); c != 413 {
+		t.Errorf("over MaxUpload: %d", c)
+	}
+	if c := post("/api/upload/x", strings.NewReader(strings.Repeat("x", MaxBody+1))); c != 413 {
+		t.Errorf("a big body elsewhere: %d", c)
+	}
+}
+
 func TestCheckAndPages(t *testing.T) {
 	_, base := newRelay(t, Config{TLS: true})
 	if r, _ := get(t, base+"/v1/check", "Authorization", "Bearer "+secret); r.StatusCode != 204 {
