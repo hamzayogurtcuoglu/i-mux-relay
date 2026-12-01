@@ -51,14 +51,72 @@ docker logs imux-relay          # the link
 
 ### Behind your own proxy
 
-If Caddy, nginx or another proxy already serves HTTPS on the server, run the relay in plain
-HTTP behind it and let the proxy pass `Upgrade` connections:
+If nginx, Caddy or another proxy already serves HTTPS on the server (ports 80 and 443 are its),
+run the relay in plain HTTP on a local port behind it. With the one-line install, give the
+service its new command in an override, which updates keep:
 
 ```sh
-imux-relay --listen 127.0.0.1:8080 --no-tls --behind-proxy --domain relay.example.com
+sudo systemctl edit imux-relay
 ```
 
-With your own certificate instead of Let's Encrypt: `--cert cert.pem --key key.pem`.
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/imux-relay --data /var/lib/imux-relay --listen 127.0.0.1:8080 --no-tls --behind-proxy --domain relay.example.com
+```
+
+```sh
+sudo systemctl restart imux-relay
+```
+
+The proxy must pass the computer's WebSocket and the phones' live streams. For nginx, with a
+certificate for the name (`sudo certbot --nginx -d relay.example.com` gets one):
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name relay.example.com;
+    ssl_certificate     /etc/letsencrypt/live/relay.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/relay.example.com/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;     # the computer's WebSocket
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_buffering off;                        # the phones' live streams
+        proxy_read_timeout 1h;
+    }
+}
+```
+
+```sh
+sudo nginx -t && sudo systemctl reload nginx
+sudo imux-relay secret --data /var/lib/imux-relay    # the link, with the domain
+```
+
+A relay at a new address is a new place for the computers: on each, `imux phone relay off`,
+then the new link (`imux phone relay '<link>'`), and pair the phones again.
+
+With your own certificate instead of Let's Encrypt, and no proxy: `--cert cert.pem --key key.pem`.
+
+### Remove it
+
+Installed with the one line:
+
+```sh
+sudo systemctl disable --now imux-relay
+sudo rm -rf /etc/systemd/system/imux-relay.service /etc/systemd/system/imux-relay.service.d \
+  /usr/local/bin/imux-relay /var/lib/imux-relay
+sudo systemctl daemon-reload
+sudo userdel imux-relay
+```
+
+`/var/lib/imux-relay` holds the secret, the rooms' keys and the certificates: the computers that
+used the relay need another one then (`imux phone relay off` on each). With Docker:
+`docker rm -f imux-relay && docker volume rm imux-relay`.
 
 ## Each computer's room
 
