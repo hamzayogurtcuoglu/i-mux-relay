@@ -151,14 +151,14 @@ on each of your computers.
 
 ## What the relay can see
 
-The addresses and times of your phone and computer, the sizes of what passes, and the app's own
-files (HTML, JavaScript), which a relay could change. It cannot read what the phone and the
-computer say. **Use a relay you run or trust.** The secret keeps strangers from connecting their
-computers to yours.
+The addresses and times of your phone and computer, and the sizes of what passes. It cannot read
+what the phone and the computer say. **Use a relay you run or trust.** The secret keeps strangers
+from connecting their computers to yours.
 
-The relay serves the app's code to your phone, so it is as trusted as your computer: give it a
-domain of your own rather than sslip.io (whoever controls a name's DNS can get a certificate for
-it), and keep its server for the relay alone.
+From i-mux 0.85.0 the phone's app comes from GitHub Pages, not from the relay, and i-mux serves
+no page through it: a relay never hands your phone a program, so neither its link nor its server
+reaches the phone's keys. Before 0.85.0 the relay served the app's code, which made it as trusted
+as your computer.
 
 ## Protocol
 
